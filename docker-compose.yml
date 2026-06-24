@@ -10,10 +10,6 @@ services:
     network_mode: host
     environment:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-    ports:
-      - "3030:3030"
-      - "5901:5901"
-      - "6080:6080"
     volumes:
       - ./server.py:/app/server.py:ro
       - ./uc_signup.py:/app/uc_signup.py:ro
