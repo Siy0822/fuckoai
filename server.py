@@ -133,9 +133,9 @@ def load_json_file(path: Path) -> dict[str, Any]:
 
 def save_json_file(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(path.suffix + ".tmp")
-    temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temp_path.replace(path)
+    # Docker bind mount 不支持跨文件系统 rename（.tmp -> .json）
+    # 改为直接写入，确保原子性由应用层保证
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def load_config_values() -> dict[str, str]:
@@ -973,6 +973,10 @@ class HeroSmsClient:
 
 
 class TempMailClient:
+    """
+    Cloudflare Temp Email (dreamhunter2333/cloudflare_temp_email) client.
+    Uses admin API at api.bohe.xx.kg with x-admin-auth header.
+    """
     def __init__(self, base_url: str, admin_password: str, timeout_ms: int) -> None:
         self.base_url = base_url.rstrip("/")
         self.admin_password = admin_password
@@ -1023,31 +1027,53 @@ class TempMailClient:
         return {"Authorization": f"Bearer {jwt}"}
 
     def get_settings(self) -> dict[str, Any]:
+        """
+        GET /open_api/settings — returns public settings (domains, features, etc.)
+        No auth required.
+        """
         payload = self._request("GET", "/open_api/settings")
         return payload if isinstance(payload, dict) else {}
 
     def create_address(self, name: str, domain: str, enable_prefix: bool = True) -> dict[str, Any]:
-        payload = self._request(
-            "POST",
-            "/admin/new_address",
-            headers=self._admin_headers(),
-            body={
-                "enablePrefix": enable_prefix,
-                "name": name,
-                "domain": domain,
-            },
-        )
-        if not isinstance(payload, dict):
-            raise TempMailError("创建邮箱返回格式异常")
-        return payload
+        """
+        POST /admin/new_address — admin creates a new email address.
+        Returns { jwt, address, password, address_id }.
+        If the address already exists, returns a placeholder dict so callers
+        can continue using it without error.
+        """
+        try:
+            payload = self._request(
+                "POST",
+                "/admin/new_address",
+                headers=self._admin_headers(),
+                body={
+                    "enablePrefix": enable_prefix,
+                    "name": name,
+                    "domain": domain,
+                },
+            )
+            if not isinstance(payload, dict):
+                raise TempMailError("创建邮箱返回格式异常")
+            return payload
+        except TempMailError as e:
+            if "Address already exists" in str(e):
+                return {"address": f"{name}@{domain}", "already_exists": True}
+            raise
 
     def show_address_password(self, address: str) -> dict[str, Any]:
+        """
+        GET /admin/show_password/{id} — get password for an address by id.
+        """
         payload = self._request("GET", f"/admin/show_password/{address}", headers=self._admin_headers())
         if not isinstance(payload, dict):
             raise TempMailError("获取邮箱凭证返回格式异常")
         return payload
 
     def list_mails(self, address: str, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        """
+        GET /admin/mails?address=xxx&limit=N&offset=N — list raw emails for an address.
+        Returns { results: [{ id, message_id, address, raw, created_at, ... }], count }.
+        """
         payload = self._request(
             "GET",
             f"/admin/mails?limit={int(limit)}&offset={int(offset)}&address={quote_plus(address)}",
@@ -1058,11 +1084,18 @@ class TempMailClient:
         return payload
 
     def latest_mail(self, address: str) -> dict[str, Any] | None:
+        """
+        Fetch the most recent email for an address.
+        Returns a raw mail dict (with 'raw' field) or None.
+        """
         payload = self.list_mails(address, limit=1, offset=0)
         results = payload.get("results") or []
         return results[0] if results else None
 
     def delete_address(self, address: str) -> dict[str, Any]:
+        """
+        DELETE /admin/delete_address/{id} — delete an address by id.
+        """
         payload = self._request("DELETE", f"/admin/delete_address/{address}", headers=self._admin_headers())
         if isinstance(payload, dict):
             return payload

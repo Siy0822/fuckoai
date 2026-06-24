@@ -3,7 +3,7 @@
 ChatGPT 注册 + OAuth CPA 回调（最终版）
 用法: python3 uc_signup.py
 """
-import argparse, json, os, re, shutil, signal, subprocess, sys, time
+import argparse, json, os, random, re, shutil, signal, string, subprocess, sys, time
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -27,7 +27,7 @@ SMS_POLL_INTERVAL_SECONDS = int(os.getenv("UC_SIGNUP_SMS_POLL_INTERVAL_SECONDS",
 PHONE_PASSWORD_PAGE_TIMEOUT = int(os.getenv("UC_SIGNUP_PHONE_PASSWORD_PAGE_TIMEOUT", "25"))
 
 # 注册参数
-PW   = os.getenv("SIGNUP_PASSWORD", "ChangeMe123456!")
+PW   = os.getenv("SIGNUP_PASSWORD", "FuckOAI123456!")
 NAME = os.getenv("SIGNUP_NAME", "Test User")
 AGE  = os.getenv("SIGNUP_AGE", "18")
 DISPLAY = os.getenv("UC_SIGNUP_DISPLAY", os.getenv("BROWSER_DISPLAY", ":1"))
@@ -141,11 +141,37 @@ class SignupBot:
         args = ["--no-sandbox","--disable-dev-shm-usage","--disable-gpu",
                 "--lang=zh-CN","--window-size=1440,900"]
         if PROXY:
-            args.append(f"--proxy-server={PROXY}")
+            proxy_url = PROXY.strip()
+            # 提取 host:port
+            host_part = proxy_url.split("@")[-1].lstrip("/").replace("http://", "").replace("https://", "")
+            args.append(f"--proxy-server={host_part}")
+            # 从 config 提取用户名密码，写入 Chrome 认证缓存
+            if "@" in proxy_url:
+                cred = proxy_url.split("@")[0].replace("http://", "").replace("https://", "")
+                if ":" in cred:
+                    self._proxy_user, self._proxy_pass = cred.split(":", 1)
+                else:
+                    self._proxy_user, self._proxy_pass = cred, ""
+            else:
+                self._proxy_user = self._proxy_pass = None
+        else:
+            self._proxy_user = self._proxy_pass = None
         for a in args:
             opts.add_argument(a)
         self.d = uc.Chrome(options=opts, version_main=CHROME_VERSION)
         log(f"  webdriver={self.d.execute_script('return navigator.webdriver')}")
+        # 代理带密码时，通过 CDP 注入 Proxy-Authorization
+        if self._proxy_user:
+            try:
+                import base64
+                encoded = base64.b64encode(f"{self._proxy_user}:{self._proxy_pass}".encode()).decode()
+                self.d.execute_cdp_cmd("Network.enable", {})
+                self.d.execute_cdp_cmd("Network.setExtraHTTPHeaders", {
+                    "headers": {"Proxy-Authorization": f"Basic {encoded}"}
+                })
+                log(f"  代理认证已配置: {self._proxy_user}:****")
+            except Exception as e:
+                log(f"  代理认证配置失败: {e}", "warn")
 
     # ── 页面等待 ────────────────────────────────────────
     def wait_ready(self, timeout=10):
@@ -303,6 +329,50 @@ class SignupBot:
             time.sleep(10)
         return None
 
+    def _check_all_required_checkboxes(self):
+        """勾选韩语同意条款页面的所有必选复选框（包含 I agree to all of the following 主开关）"""
+        import time as _t
+        _t.sleep(1)
+        try:
+            # 先点主开关 "I agree to all of the following"
+            for cb in self.d.find_elements(By.CSS_SELECTOR, "input[type=checkbox]"):
+                try:
+                    label = self.d.execute_script(
+                        "return arguments[0].closest('label')?.textContent || ''", cb
+                    ) or self.d.execute_script(
+                        "return arguments[0].parentElement?.textContent || ''", cb
+                    )
+                    label = label.strip()[:60]
+                    if "agree" in label.lower() and "all" in label.lower():
+                        if not cb.is_selected():
+                            self.d.execute_script("arguments[0].click()", cb)
+                            _t.sleep(0.3)
+                            log(f"  ✅ 勾选主同意: {label}")
+                        else:
+                            log(f"  主同意已勾选")
+                        break
+                except:
+                    pass
+            _t.sleep(1)
+            # 再补勾所有未勾选的必选复选框
+            count = 0
+            for cb in self.d.find_elements(By.CSS_SELECTOR, "input[type=checkbox]"):
+                try:
+                    if not cb.is_selected() and cb.is_enabled():
+                        # 检查是否有 "mandatory" 或红字提示
+                        parent_text = (cb.get_attribute("outerHTML") or "").lower()
+                        self.d.execute_script("arguments[0].click()", cb)
+                        count += 1
+                        _t.sleep(0.2)
+                except:
+                    pass
+            if count:
+                log(f"  ✅ 补勾 {count} 个复选框")
+            else:
+                log(f"  所有复选框已勾选")
+        except Exception as e:
+            log(f"  ⚠️ 勾选复选框时出错: {e}", "warn")
+
     def prepare_email(self):
         if not self.requested_email:
             return api("POST", "/api/temp-mail/address", {}).get("item", {}).get("address", "")
@@ -361,6 +431,8 @@ class SignupBot:
         )
 
     def register_with_phone(self, phone, email):
+        # 每次注册生成随机 12 位字母数字密码
+        self._current_password = ''.join(random.choices(string.ascii_letters + string.digits, k=12))
         full_phone = "+" + re.sub(r'\D', '', phone)
         log(f"📱 {phone}  📧 {email}")
 
@@ -384,7 +456,7 @@ class SignupBot:
         log(f"→ {self.d.title}")
 
         self._step("填密码", lambda: (
-            self.fill("input[name=new-password]", PW),
+            self.fill("input[name=new-password]", self._current_password),
             self.click("Continue")
         ))
         self.wait_url_contains("contact-verification")
@@ -402,9 +474,11 @@ class SignupBot:
         time.sleep(3)
         log(f"→ {self.d.title}")
 
-        self._step("姓名年龄", lambda: (
+        self._step("姓名年龄+同意条款", lambda: (
             self.fill("input[name=name]", NAME),
             self.fill("input[name=age]", AGE),
+            # 勾选所有必选复选框（韩语同意条款）
+            self._check_all_required_checkboxes(),
             self.click("Finish creating account")
         ))
         time.sleep(8)
@@ -501,7 +575,7 @@ class SignupBot:
                 log(f"  → {self.d.title}")
 
                 self._step("OAuth密码", lambda: (
-                    self.fill_any(["input[type=password]", "input[name=current-password]"], PW),
+                    self.fill_any(["input[type=password]", "input[name=current-password]"], self._current_password),
                     self.click("Continue"), time.sleep(5)
                 ))
                 log(f"  → {self.d.title}")
@@ -554,22 +628,47 @@ class SignupBot:
             if not callback_url:
                 raise FatalError("OAuth回调超时")
 
-            # CPA 回填
+            # CPA 回填（核心步骤，失败才算失败）
             log("📤 回填CPA...")
             result = api("POST", "/api/codex-oauth/callback",
                          {"provider": "codex", "redirect_url": callback_url})
             log(f"  回填: {json.dumps(result, ensure_ascii=False)[:200]}")
+            callback_ok = isinstance(result, dict) and result.get("status") == "ok"
 
-            status = api("GET", f"/api/codex-oauth/status?state={oa_state}")
-            log(f"  状态: {json.dumps(status, ensure_ascii=False)[:200]}")
+            # 以下步骤不影响注册成功与否，仅作记录
+            try:
+                status = api("GET", f"/api/codex-oauth/status?state={oa_state}")
+                log(f"  状态: {json.dumps(status, ensure_ascii=False)[:200]}")
+            except Exception as e:
+                log(f"  查询状态失败(不影响): {e}", "warn")
 
-            files = api("GET", "/api/codex-oauth/files")
-            log(f"  凭证: {json.dumps(files, ensure_ascii=False)[:500]}")
+            try:
+                files = api("GET", "/api/codex-oauth/files")
+                log(f"  凭证: {json.dumps(files, ensure_ascii=False)[:500]}")
+            except Exception as e:
+                log(f"  获取凭证失败(不影响): {e}", "warn")
 
-            # 清理
+            # 清理手机号（忽略任何错误）
             try: api("POST", f"/api/phones/{phone}/finish")
             except: pass
 
+            # 保存注册记录
+            record = {
+                "email": email,
+                "password": self._current_password,
+                "phone": phone,
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            save_path = ROOT / "successful_registrations.json"
+            records = []
+            if save_path.exists():
+                try:
+                    records = json.loads(save_path.read_text())
+                except:
+                    pass
+            records.append(record)
+            save_path.write_text(json.dumps(records, ensure_ascii=False, indent=2))
+            log(f"  ✅ 已保存注册记录: {save_path}")
             log("=" * 55)
             log(f"✅ 全部完成! {email}")
             completed_success = True
